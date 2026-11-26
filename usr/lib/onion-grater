@@ -1,4 +1,5 @@
-#!/usr/bin/python3 -Bsu
+#!/usr/bin/python3 -IBu
+## Note: python3's -I argument implies -s.
 
 # This filter proxy allows fine-grained access allowlists of commands
 # (and their argunents) and events on a per-application basis, stored
