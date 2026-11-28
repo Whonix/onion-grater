@@ -58,6 +58,8 @@ openat getdents64 getcwd accept4 clone recvfrom shutdown madvise pipe2 dup2 \
 wait4 mkdir fchownat _llseek send recv faccessat readlinkat newfstatat ppoll \
 epoll_create1 select pread64 clone3 mremap
 SystemCallArchitectures=native
+MemoryDenyWriteExecute=true
+NoExecPaths=/run /tmp /var/tmp /dev/shm
 
 ## ProcSubset=pid above is disabled because:
 # onion-grater[23859]: Traceback (most recent call last):
