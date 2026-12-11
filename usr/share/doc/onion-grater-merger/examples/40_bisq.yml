@@ -33,12 +33,14 @@
     HSFETCH:
       - '\S+( SERVER=\S+)*'
 
-    ## Bisq 2
-    SETCONF:
-      - pattern:       'DisableNetwork=[01]'
+    ## Bisq 2 (never allow an AppVM to disable Tor across sys-whonix via DisableNetwork=1)
+    GETCONF:
+      - pattern:       'DisableNetwork'
         response:
         - pattern:     '250 DisableNetwork=.*'
           replacement: '250 DisableNetwork=0'
+    SETCONF:
+      - pattern:       'DisableNetwork=[01]'
   events:
     ## Bisq 2
     SIGNAL:
