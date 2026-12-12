@@ -184,10 +184,12 @@
 #    circuit n
 
 import argparse
+import collections
 import contextlib
 import fcntl
 import glob
 import ipaddress
+import itertools
 import os.path
 import re
 import socket
@@ -195,6 +197,7 @@ import socketserver
 import struct
 import sys
 import textwrap
+import threading
 import time
 
 import psutil
@@ -210,6 +213,14 @@ DEFAULT_COOKIE_PATH = "/run/tor/control.authcookie"
 # controller connection.
 TOR_CONTROLLER_PING_INTERVAL = 1.0
 LOCAL_VETH_NETWORK = "10.200.1.0/24"
+OWNED_ONIONS_LOCK = threading.Lock()
+OWNED_ONIONS_COND = threading.Condition(OWNED_ONIONS_LOCK)
+CLIENT_OWNED_ONIONS: dict[str, set[str]] = {}
+# The onion services each client last asked for with HSFETCH.
+MAX_FETCHED_ONIONS = 1000
+CLIENT_FETCHED_ONIONS: dict[str, collections.deque[str]] = {}
+INFLIGHT_HS_SEQ = itertools.count(1)
+CLIENT_INFLIGHT_HS: dict[str, set[int]] = {}
 
 
 class NoRewriteMatch(RuntimeError):
@@ -292,6 +303,14 @@ class FilteredControlPortProxySession:
         self.client_streams = set()
         self.subscribed_event_listeners = []
         self.client_buf = b""
+        # Qubes clients are isolated by source qube IP. Keep the original
+        # per-connection behavior for local clients so reconnecting does not
+        # make their own detached onion services impossible to remove.
+        self.owner_key = (
+            None
+            if self.client_pid is not None
+            else f"host:{self.client_address[0]}"
+        )
 
     def debug_log_send(self, line):
         if GLOBAL_ARGS.print_responses:
@@ -330,7 +349,11 @@ class FilteredControlPortProxySession:
     def get_rule(self, cmd, arg_str):
         allowed_args = self.allowed_commands.get(cmd, [])
         return next(
-            (rule for rule in allowed_args if re.match(rule["pattern"] + "$", arg_str)),
+            (
+                rule
+                for rule in allowed_args
+                if re.fullmatch(rule["pattern"], arg_str)
+            ),
             None,
         )
 
@@ -339,14 +362,60 @@ class FilteredControlPortProxySession:
             new_line = args_rewriter(line)
             self.debug_log_rewrite("command", line, new_line)
             line = new_line
+        upper_line = line.lstrip().upper()
+        hsfetch = self.owner_key is not None and re.match(
+            r"\s*HSFETCH\s+(\S+)", line, re.IGNORECASE
+        )
+        add_onion = self.owner_key is not None and upper_line.startswith("ADD_ONION ")
+        inflight_id = None
+        if hsfetch or add_onion:
+            # Hold HS_DESC events for this client while its command is in
+            # flight, and record the onion address only once Tor accepts it.
+            with OWNED_ONIONS_COND:
+                inflight_id = next(INFLIGHT_HS_SEQ)
+                CLIENT_INFLIGHT_HS.setdefault(self.owner_key, set()).add(inflight_id)
+        need_retry = False
+        response = ""
         try:
             response = self.controller.msg(line.strip()).raw_content()
         except (stem.SocketClosed, stem.SocketError):
             if retry:
                 raise
+            need_retry = True
+        finally:
+            if inflight_id is not None:
+                svc_match = add_onion and re.search(
+                    r"(?m)^250-ServiceID=(\S+)\r?$", response
+                )
+                with OWNED_ONIONS_COND:
+                    if svc_match:
+                        onion_id = svc_match.group(1).lower().removesuffix(".onion")
+                        CLIENT_OWNED_ONIONS.setdefault(self.owner_key, set()).add(
+                            onion_id
+                        )
+                    elif hsfetch and response.startswith("250"):
+                        CLIENT_FETCHED_ONIONS.setdefault(
+                            self.owner_key,
+                            collections.deque(maxlen=MAX_FETCHED_ONIONS),
+                        ).append(hsfetch.group(1).lower())
+                    inflight = CLIENT_INFLIGHT_HS.get(self.owner_key)
+                    if inflight is not None:
+                        inflight.discard(inflight_id)
+                        if not inflight:
+                            del CLIENT_INFLIGHT_HS[self.owner_key]
+                    OWNED_ONIONS_COND.notify_all()
+        if need_retry:
             self.recover_controller()
             self.proxy_line(line, args_rewriter, response_rewriter, retry=True)
             return
+        if (
+            self.owner_key is not None
+            and upper_line.startswith("DEL_ONION ")
+            and response.startswith("250")
+        ):
+            onion_id = line.strip().split(None, 1)[1].lower().removesuffix(".onion")
+            with OWNED_ONIONS_LOCK:
+                CLIENT_OWNED_ONIONS.get(self.owner_key, set()).discard(onion_id)
         if response_rewriter:
             new_response = response_rewriter(response)
             self.debug_log_rewrite("response", response, new_response)
@@ -368,8 +437,11 @@ class FilteredControlPortProxySession:
         if line[-2:] == "\r\n":
             terminator = "\r\n"
             line = line[:-2]
+        elif line[-1:] == "\n":
+            terminator = "\n"
+            line = line[:-1]
         for r in replacers:
-            match = re.match(r["pattern"] + "$", line)
+            match = re.fullmatch(r["pattern"], line)
             if match:
                 return (
                     r["replacement"].format(
@@ -429,7 +501,60 @@ class FilteredControlPortProxySession:
                 pass
         return my_circuits
 
+    def is_my_hs_desc_event(self, event) -> bool:
+        # HSFETCH only entitles a qube to the events of a lookup. CREATED,
+        # UPLOAD and UPLOADED would tell it that another qube on this
+        # gateway hosts the onion service.
+        is_lookup = isinstance(
+            event, stem.response.events.HSDescContentEvent
+        ) or event.action in [
+            stem.HSDescAction.REQUESTED,
+            stem.HSDescAction.RECEIVED,
+            stem.HSDescAction.FAILED,
+        ]
+        with OWNED_ONIONS_COND:
+            if event.address in CLIENT_OWNED_ONIONS.get(self.owner_key, ()):
+                return True
+            if is_lookup and event.address in CLIENT_FETCHED_ONIONS.get(
+                self.owner_key, ()
+            ):
+                return True
+            wait_ids = set(CLIENT_INFLIGHT_HS.get(self.owner_key, ()))
+            if not wait_ids:
+                return False
+            OWNED_ONIONS_COND.wait_for(
+                lambda: wait_ids.isdisjoint(
+                    CLIENT_INFLIGHT_HS.get(self.owner_key, ())
+                ),
+                timeout=1.0,
+            )
+            if event.address in CLIENT_OWNED_ONIONS.get(self.owner_key, ()):
+                return True
+            return is_lookup and event.address in CLIENT_FETCHED_ONIONS.get(
+                self.owner_key, ()
+            )
+
     def event_cb(self, event, event_rewriter=None):
+        # Tor sends HS_DESC events about every onion service it publishes
+        # or looks up to every subscriber, so only pass on events about
+        # onion services this qube added and about its own HSFETCH lookups.
+        if (
+            not GLOBAL_ARGS.disable_filtering
+            and self.owner_key is not None
+            and isinstance(
+                event,
+                (
+                    stem.response.events.HSDescEvent,
+                    stem.response.events.HSDescContentEvent,
+                ),
+            )
+            and not self.is_my_hs_desc_event(event)
+        ):
+            if GLOBAL_ARGS.debug:
+                self.debug_log(
+                    "dropped restricted HS_DESC event: " + event.raw_content()
+                )
+            return
         if self.tor_browser_mode and not GLOBAL_ARGS.disable_filtering:
             if isinstance(event, stem.response.events.StreamEvent):
                 if event.id not in self.client_streams:
@@ -678,6 +803,65 @@ class FilteredControlPortProxySession:
 
                         args_rewriter = _args_rewriter
 
+                    # Bisq 2 disables Tor while it sets up its onion service.
+                    # Tor's DisableNetwork option is global, so acknowledge the
+                    # allowed request without letting one qube stop every qube.
+                    if (
+                        not GLOBAL_ARGS.disable_filtering
+                        and cmd == "SETCONF"
+                        and arg_str == "DisableNetwork=1"
+                    ):
+                        self.respond("250 OK")
+                        continue
+
+                    if (
+                        not GLOBAL_ARGS.disable_filtering
+                        and self.owner_key is not None
+                        and cmd == "DEL_ONION"
+                    ):
+                        target_onion = arg_str.strip().lower().removesuffix(".onion")
+                        with OWNED_ONIONS_LOCK:
+                            owned = CLIENT_OWNED_ONIONS.get(self.owner_key, set())
+                            is_owned = target_onion in owned
+                        if not is_owned:
+                            self.filter_line(line)
+                            continue
+
+                    if (
+                        not GLOBAL_ARGS.disable_filtering
+                        and self.owner_key is not None
+                        and cmd == "GETINFO"
+                        and arg_str.strip() == "onions/current"
+                    ):
+                        old_onions_rewriter = response_rewriter
+
+                        def _onions_response_rewriter(
+                            raw_resp,
+                            old_onions_rewriter=old_onions_rewriter,
+                        ):
+                            with OWNED_ONIONS_LOCK:
+                                owned = set(CLIENT_OWNED_ONIONS.get(self.owner_key, set()))
+                            kept = []
+                            for raw_line in raw_resp.splitlines():
+                                candidate = raw_line.strip()
+                                if candidate.startswith("250+onions/current=") or candidate.startswith("250-onions/current="):
+                                    val = candidate.split("=", 1)[1].strip().lower().removesuffix(".onion")
+                                    if val and val in owned:
+                                        kept.append(val)
+                                elif candidate not in (".", "250 OK"):
+                                    val = candidate.lower().removesuffix(".onion")
+                                    if val in owned:
+                                        kept.append(val)
+                            if kept:
+                                out = "250+onions/current=\r\n" + "\r\n".join(kept) + "\r\n.\r\n250 OK\r\n"
+                            else:
+                                out = "250-onions/current=\r\n250 OK\r\n"
+                            if old_onions_rewriter:
+                                out = old_onions_rewriter(out)
+                            return out
+
+                        response_rewriter = _onions_response_rewriter
+
                     if (
                         self.tor_browser_mode
                         and cmd == "GETINFO"
@@ -846,10 +1030,25 @@ class FilteredControlPortProxyHandler(socketserver.StreamRequestHandler):
         ]
         if len(matched_filters) == 0:
             return
-        elif len(matched_filters) > 1:
-            raise RuntimeError(
-                "multiple filters matched: " + ", ".join(matched_filters)
-            )
+        if len(matched_filters) > 1:
+            matcher_keys = {key for key, _ in matchers}
+            def specificity(filter_):
+                return sum(
+                    key in matcher_keys
+                    and filter_.get(key) is not None
+                    and filter_.get(key) != ["*"]
+                    for key in matcher_keys
+                )
+            most_specific = max(specificity(filter_) for filter_ in matched_filters)
+            matched_filters = [
+                filter_ for filter_ in matched_filters
+                if specificity(filter_) == most_specific
+            ]
+            if len(matched_filters) > 1:
+                raise RuntimeError(
+                    "multiple filters matched: "
+                    + ", ".join(filter_.get("name", "unnamed") for filter_ in matched_filters)
+                )
         matched_filter = matched_filters[0]
         self.filter_name = matched_filter["name"]
         commands = matched_filter.get("commands", {}) or {}
