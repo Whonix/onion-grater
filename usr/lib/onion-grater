@@ -184,10 +184,12 @@
 #    circuit n
 
 import argparse
+import collections
 import contextlib
 import fcntl
 import glob
 import ipaddress
+import itertools
 import os.path
 import re
 import socket
@@ -212,7 +214,13 @@ DEFAULT_COOKIE_PATH = "/run/tor/control.authcookie"
 TOR_CONTROLLER_PING_INTERVAL = 1.0
 LOCAL_VETH_NETWORK = "10.200.1.0/24"
 OWNED_ONIONS_LOCK = threading.Lock()
+OWNED_ONIONS_COND = threading.Condition(OWNED_ONIONS_LOCK)
 CLIENT_OWNED_ONIONS: dict[str, set[str]] = {}
+# The onion services each client last asked for with HSFETCH.
+MAX_FETCHED_ONIONS = 1000
+CLIENT_FETCHED_ONIONS: dict[str, collections.deque[str]] = {}
+INFLIGHT_HS_SEQ = itertools.count(1)
+CLIENT_INFLIGHT_HS: dict[str, set[int]] = {}
 
 
 class NoRewriteMatch(RuntimeError):
@@ -354,22 +362,53 @@ class FilteredControlPortProxySession:
             new_line = args_rewriter(line)
             self.debug_log_rewrite("command", line, new_line)
             line = new_line
+        upper_line = line.lstrip().upper()
+        hsfetch = self.owner_key is not None and re.match(
+            r"\s*HSFETCH\s+(\S+)", line, re.IGNORECASE
+        )
+        add_onion = self.owner_key is not None and upper_line.startswith("ADD_ONION ")
+        inflight_id = None
+        if hsfetch or add_onion:
+            # Hold HS_DESC events for this client while its command is in
+            # flight, and record the onion address only once Tor accepts it.
+            with OWNED_ONIONS_COND:
+                inflight_id = next(INFLIGHT_HS_SEQ)
+                CLIENT_INFLIGHT_HS.setdefault(self.owner_key, set()).add(inflight_id)
+        need_retry = False
+        response = ""
         try:
             response = self.controller.msg(line.strip()).raw_content()
         except (stem.SocketClosed, stem.SocketError):
             if retry:
                 raise
+            need_retry = True
+        finally:
+            if inflight_id is not None:
+                svc_match = add_onion and re.search(
+                    r"(?m)^250-ServiceID=(\S+)\r?$", response
+                )
+                with OWNED_ONIONS_COND:
+                    if svc_match:
+                        onion_id = svc_match.group(1).lower().removesuffix(".onion")
+                        CLIENT_OWNED_ONIONS.setdefault(self.owner_key, set()).add(
+                            onion_id
+                        )
+                    elif hsfetch and response.startswith("250"):
+                        CLIENT_FETCHED_ONIONS.setdefault(
+                            self.owner_key,
+                            collections.deque(maxlen=MAX_FETCHED_ONIONS),
+                        ).append(hsfetch.group(1).lower())
+                    inflight = CLIENT_INFLIGHT_HS.get(self.owner_key)
+                    if inflight is not None:
+                        inflight.discard(inflight_id)
+                        if not inflight:
+                            del CLIENT_INFLIGHT_HS[self.owner_key]
+                    OWNED_ONIONS_COND.notify_all()
+        if need_retry:
             self.recover_controller()
             self.proxy_line(line, args_rewriter, response_rewriter, retry=True)
             return
-        upper_line = line.lstrip().upper()
-        if self.owner_key is not None and upper_line.startswith("ADD_ONION "):
-            svc_match = re.search(r"(?m)^250-ServiceID=(\S+)\r?$", response)
-            if svc_match:
-                onion_id = svc_match.group(1).lower().removesuffix(".onion")
-                with OWNED_ONIONS_LOCK:
-                    CLIENT_OWNED_ONIONS.setdefault(self.owner_key, set()).add(onion_id)
-        elif (
+        if (
             self.owner_key is not None
             and upper_line.startswith("DEL_ONION ")
             and response.startswith("250")
@@ -462,7 +501,60 @@ class FilteredControlPortProxySession:
                 pass
         return my_circuits
 
+    def is_my_hs_desc_event(self, event) -> bool:
+        # HSFETCH only entitles a qube to the events of a lookup. CREATED,
+        # UPLOAD and UPLOADED would tell it that another qube on this
+        # gateway hosts the onion service.
+        is_lookup = isinstance(
+            event, stem.response.events.HSDescContentEvent
+        ) or event.action in [
+            stem.HSDescAction.REQUESTED,
+            stem.HSDescAction.RECEIVED,
+            stem.HSDescAction.FAILED,
+        ]
+        with OWNED_ONIONS_COND:
+            if event.address in CLIENT_OWNED_ONIONS.get(self.owner_key, ()):
+                return True
+            if is_lookup and event.address in CLIENT_FETCHED_ONIONS.get(
+                self.owner_key, ()
+            ):
+                return True
+            wait_ids = set(CLIENT_INFLIGHT_HS.get(self.owner_key, ()))
+            if not wait_ids:
+                return False
+            OWNED_ONIONS_COND.wait_for(
+                lambda: wait_ids.isdisjoint(
+                    CLIENT_INFLIGHT_HS.get(self.owner_key, ())
+                ),
+                timeout=1.0,
+            )
+            if event.address in CLIENT_OWNED_ONIONS.get(self.owner_key, ()):
+                return True
+            return is_lookup and event.address in CLIENT_FETCHED_ONIONS.get(
+                self.owner_key, ()
+            )
+
     def event_cb(self, event, event_rewriter=None):
+        # Tor sends HS_DESC events about every onion service it publishes
+        # or looks up to every subscriber, so only pass on events about
+        # onion services this qube added and about its own HSFETCH lookups.
+        if (
+            not GLOBAL_ARGS.disable_filtering
+            and self.owner_key is not None
+            and isinstance(
+                event,
+                (
+                    stem.response.events.HSDescEvent,
+                    stem.response.events.HSDescContentEvent,
+                ),
+            )
+            and not self.is_my_hs_desc_event(event)
+        ):
+            if GLOBAL_ARGS.debug:
+                self.debug_log(
+                    "dropped restricted HS_DESC event: " + event.raw_content()
+                )
+            return
         if self.tor_browser_mode and not GLOBAL_ARGS.disable_filtering:
             if isinstance(event, stem.response.events.StreamEvent):
                 if event.id not in self.client_streams:
